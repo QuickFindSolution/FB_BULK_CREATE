@@ -64,8 +64,8 @@ PENDING = os.path.join(BASE, "rakib_pending.json")
 DONE_FILE = os.path.join(BASE, "rakib_done.txt")
 LIC_FILE = os.path.join(BASE, ".rakib_license.json")
 APPROVED_CACHE = os.path.join(BASE, ".approved_cache.txt")
-APPROVED_URL = ("https://raw.githubusercontent.com/rakibtool-dev/"
-                "FBNEWCREATE/refs/heads/main/Approved.txt")
+APPROVED_URL = ("https://raw.githubusercontent.com/QuickFindSolution/"
+                "FB_BULK_CREATE/refs/heads/main/Approved.txt")
 DL_DIRS = ("/sdcard/Download", "/storage/emulated/0/Download",
            os.path.expanduser("~/storage/downloads"))
 
