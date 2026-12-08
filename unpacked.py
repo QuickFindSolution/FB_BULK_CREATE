@@ -3120,8 +3120,8 @@ def gate_screen(key, status="WAITING", expires=None):
     _edge("+", "-", "+", RED)
     _hrow("PRICE LIST", GREEN)
     _edge("+", "-", "+", RED)
-    for a, b, c in PRICES:
-        _prow(a, b, c)
+    for a, b in PRICES:
+        _prow(a, b, "")
     _edge("+", "-", "+", RED)
     _kv("NETWORK", NETWORK_NOTE, GREEN)
     _kv("BEP20", USDT_BEP20 + "  (SEND USDT)")
