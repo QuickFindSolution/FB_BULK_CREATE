@@ -265,6 +265,7 @@ def save_ok(r):
     uid = (r.get("uid") or "").strip()
     pw = (r.get("pass") or "").strip()
     num = (r.get("number") or r.get("phone") or "").strip().lstrip("+")
+    ck = (r.get("cookie") or r.get("cookies") or "").strip()
     if not uid or not pw:
         return False
     p = out_path("SUCCESS.txt")
@@ -274,11 +275,13 @@ def save_ok(r):
                 for l in f:
                     if l.split("|", 1)[0].strip() == uid:
                         return True
+        parts = [uid, pw]
+        if num:
+            parts.append(num)
+        if ck:
+            parts.append(ck)
         with open(p, "a", encoding="utf-8") as f:
-            if num:
-                f.write("%s|%s|%s\n" % (uid, pw, num))
-            else:
-                f.write("%s|%s\n" % (uid, pw))
+            f.write("|".join(parts) + "\n")
         chmod600(p)
         return True
     except Exception:
