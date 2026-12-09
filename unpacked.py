@@ -265,7 +265,13 @@ def save_ok(r):
     uid = (r.get("uid") or "").strip()
     pw = (r.get("pass") or "").strip()
     num = (r.get("number") or r.get("phone") or "").strip().lstrip("+")
-    ck = (r.get("cookie") or r.get("cookies") or "").strip()
+    raw_ck = r.get("cookie") if r.get("cookie") is not None else r.get("cookies")
+    if isinstance(raw_ck, dict):
+        ck = "; ".join(f"{k}={v}" for k, v in raw_ck.items() if v is not None).strip()
+    elif raw_ck:
+        ck = str(raw_ck).strip()
+    else:
+        ck = ""
     if not uid or not pw:
         return False
     p = out_path("SUCCESS.txt")
