@@ -1,424 +1,377 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+<?php
+// RatTara payment endpoint: plans / order / claim
+// Flow: client asks for an order -> server gives an exact USDT amount ->
+// customer pays on Binance -> customer sends the Binance transaction ID ->
+// server checks Binance -> server creates the license and returns its key.
 
-"""
-RatTara License Client  (Termux / Linux / Windows)
+ob_start();
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
+header('X-Content-Type-Options: nosniff');
 
-Install:
-    pip install requests rich
+const ORDER_LIFETIME_SECONDS = 3600;     // customer has 60 min to pay and claim
+const BINANCE_CACHE_SECONDS  = 15;       // never call Binance more often than this
+const BINANCE_LOOKBACK_MS    = 4500000;  // 75 min
+const ALLOWED_ORDER_TYPES    = ['C2C', 'PAY'];
+const CURRENCY               = 'USDT';
 
-Run:
-    python rattara_license.py
+// Plans: code => [label, days, base price in USDT]
+const PLANS = [
+    '15D' => ['15 DAYS', 15, '3.10'],
+    '30D' => ['30 DAYS', 30, '4.50'],
+];
 
-Talks to:  https://rattarasms.com/admin/api.php
-Theme:     matches the RatTara admin panel (dark navy + violet).
-"""
+function out(int $code, array $data): void
+{
+    if (ob_get_length()) { ob_clean(); }   // drop stray output (e.g. blank line in config.php)
+    http_response_code($code);
+    echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
 
-import hashlib
-import hmac
-import json
-import os
-import platform
-import secrets
-import sys
-import time
-from datetime import datetime
-from pathlib import Path
+function fail(int $http, string $code, string $message, array $extra = []): void
+{
+    out($http, array_merge(['success' => false, 'code' => $code, 'message' => $message], $extra));
+}
 
-try:
-    import requests
-    from rich import box
-    from rich.align import Align
-    from rich.console import Console, Group
-    from rich.panel import Panel
-    from rich.prompt import Prompt
-    from rich.table import Table
-    from rich.text import Text
-except ImportError:
-    print("Missing packages. Install them with:")
-    print("    pip install rich requests")
-    sys.exit(1)
+if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+    fail(405, 'method', 'POST method required.');
+}
 
-# --------------------------------------------------------------------------
-# Settings
-# --------------------------------------------------------------------------
-API_URL = "https://rattarasms.com/admin/api.php"
-APP_VERSION = "1.1.0"
-TIMEOUT_SECONDS = 20
-CLOCK_TOLERANCE = 600  # seconds allowed between server clock and this device
-DATA_FILE = Path(__file__).resolve().with_name(".rattara_device.json")
+require_once __DIR__ . '/config.php';
+$secrets = require __DIR__ . '/pay_secrets.php';
 
-# Colours = same palette as the admin panel
-BG = "#090d1b"
-PANEL = "#11182b"
-LINE = "#26304a"
-VIOLET = "#a78bfa"
-VIOLET_SOFT = "#c4b5fd"
-TEXT = "#f4f5ff"
-MUTED = "#aab3c8"
-GREEN = "#4ade80"
-RED = "#f87171"
-AMBER = "#fbbf24"
+// ---------------------------------------------------------------- input
+if (stripos($_SERVER['CONTENT_TYPE'] ?? '', 'application/json') !== 0) {
+    fail(415, 'content_type', 'Content-Type must be application/json.');
+}
+if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 4096) {
+    fail(413, 'too_large', 'Request is too large.');
+}
+$input = json_decode(file_get_contents('php://input', false, null, 0, 4097) ?: '', true);
+if (!is_array($input)) {
+    fail(400, 'bad_json', 'Invalid JSON request.');
+}
 
-console = Console()
+$ip = $_SERVER['REMOTE_ADDR'] ?? '';
+if (!filter_var($ip, FILTER_VALIDATE_IP)) {
+    fail(400, 'bad_ip', 'Invalid client address.');
+}
 
+$action   = is_string($input['action'] ?? null) ? $input['action'] : '';
+$deviceId = is_string($input['device_id'] ?? null) ? trim($input['device_id']) : '';
+if (!preg_match('/^[A-Za-z0-9._:-]{8,191}$/', $deviceId)) {
+    fail(400, 'bad_device', 'Invalid device ID.');
+}
 
-# --------------------------------------------------------------------------
-# Local storage (device id + remembered license key)
-# --------------------------------------------------------------------------
-def load_data():
-    try:
-        if DATA_FILE.exists():
-            data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-    except (OSError, json.JSONDecodeError):
-        pass
-    return {}
+// ---------------------------------------------------------------- helpers
+function attemptsCount(PDO $pdo, string $kind, string $ip, string $deviceId, int $minutes): array
+{
+    $q = $pdo->prepare("SELECT COUNT(*) FROM pay_attempts WHERE kind = ? AND ip_address = ?
+                        AND created_at > NOW() - INTERVAL $minutes MINUTE");
+    $q->execute([$kind, $ip]);
+    $byIp = (int)$q->fetchColumn();
 
+    $q = $pdo->prepare("SELECT COUNT(*) FROM pay_attempts WHERE kind = ? AND device_id = ?
+                        AND created_at > NOW() - INTERVAL $minutes MINUTE");
+    $q->execute([$kind, $deviceId]);
+    return [$byIp, (int)$q->fetchColumn()];
+}
 
-def save_data(data):
-    try:
-        DATA_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        try:
-            os.chmod(DATA_FILE, 0o600)
-        except OSError:
-            pass
-        return True
-    except OSError:
-        return False
-
-
-def device_id():
-    """Persistent random installation ID (not a hardware identifier)."""
-    data = load_data()
-    value = data.get("device_id")
-    if isinstance(value, str) and 8 <= len(value) <= 191:
-        return value
-    value = "RATTARA-" + secrets.token_hex(16).upper()
-    data["device_id"] = value
-    if not save_data(data):
-        console.print(f"[{AMBER}]Warning:[/] device ID could not be saved.")
-    return value
-
-
-def saved_key():
-    key = load_data().get("license_key")
-    return key if isinstance(key, str) and key else None
-
-
-def remember_key(key):
-    data = load_data()
-    data["license_key"] = key
-    save_data(data)
-
-
-def forget_key():
-    data = load_data()
-    data.pop("license_key", None)
-    save_data(data)
-
-
-def platform_name():
-    return "Android/Termux" if "com.termux" in os.environ.get("PREFIX", "") else platform.system()
-
-
-# --------------------------------------------------------------------------
-# UI helpers
-# --------------------------------------------------------------------------
-def wait():
-    console.input(f"\n[{MUTED}]Press Enter to continue…[/]")
-
-
-def mask(key):
-    return key[:6] + "•" * 12 + key[-6:] if key and len(key) > 12 else "•" * 8
-
-
-def header(subtitle=None):
-    console.clear()
-    wide = console.width >= 64
-
-    if wide:
-        art = [
-            "█▀█ ▄▀█ ▀█▀ ▀█▀ ▄▀█ █▀█ ▄▀█",
-            "█▀▄ █▀█  █   █  █▀█ █▀▄ █▀█",
-        ]
-        logo = Text("\n".join(art), style=f"bold {VIOLET}", justify="center")
-    else:
-        logo = Text("RATTARA", style=f"bold {VIOLET}", justify="center")
-
-    inner = Group(
-        Align.center(logo),
-        Align.center(Text("LICENSE CLIENT", style=f"bold {VIOLET_SOFT}")),
-        Align.center(Text(f"v{APP_VERSION}  •  {platform_name()}", style=MUTED)),
-    )
-    console.print(Panel(inner, border_style=VIOLET, box=box.ROUNDED, padding=(1, 2)))
-    if subtitle:
-        console.print(Text(f" {subtitle}", style=f"bold {VIOLET_SOFT}"))
-        console.print()
-
-
-def kv_table(rows, border=LINE):
-    table = Table(box=box.SIMPLE_HEAD, show_header=False, expand=True,
-                  border_style=border, padding=(0, 1))
-    table.add_column(style=MUTED, no_wrap=True)
-    table.add_column(style=f"bold {TEXT}", overflow="fold")
-    for label, value in rows:
-        table.add_row(label, value)
-    return table
-
-
-def bar(used, total, width=20):
-    total = max(total, 1)
-    filled = min(width, round(width * used / total))
-    return f"[{VIOLET}]{'█' * filled}[/][{LINE}]{'░' * (width - filled)}[/]"
-
-
-def days_left(expires_at):
-    try:
-        end = datetime.strptime(expires_at, "%Y-%m-%d %H:%M:%S")
-        return (end - datetime.now()).days
-    except (TypeError, ValueError):
-        return None
-
-
-# --------------------------------------------------------------------------
-# Server communication
-# --------------------------------------------------------------------------
-def verify_signature(data, key, nonce, dev_id):
-    """Check the HMAC the server adds, so a fake server reply is rejected."""
-    try:
-        if data.get("nonce") != nonce:
-            return False
-        ts = int(data.get("ts"))
-        if abs(time.time() - ts) > CLOCK_TOLERANCE:
-            return False
-        secret = hashlib.sha256(key.encode()).hexdigest().encode()
-        message = "|".join([
-            nonce,
-            str(ts),
-            dev_id,
-            "1" if data.get("success") is True else "0",
-            str(data.get("expires_at") or ""),
-            str(data.get("license_status") or ""),
-        ])
-        expected = hmac.new(secret, message.encode(), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(expected, str(data.get("sig", "")))
-    except (TypeError, ValueError):
-        return False
-
-
-def call_server(key, action):
-    """Returns (ok, http_status, data, error_text)."""
-    dev = device_id()
-    nonce = secrets.token_hex(16)
-    payload = {
-        "action": action,
-        "license_key": key,
-        "device_id": dev,
-        "device_name": (platform.node() or "Termux device")[:120],
-        "platform": platform_name(),
-        "app_version": APP_VERSION,
-        "nonce": nonce,
+function addAttempt(PDO $pdo, string $kind, string $ip, string $deviceId): void
+{
+    $pdo->prepare("INSERT INTO pay_attempts (ip_address, device_id, kind) VALUES (?, ?, ?)")
+        ->execute([$ip, $deviceId, $kind]);
+    // Keep the table small.
+    if (random_int(1, 50) === 1) {
+        $pdo->exec("DELETE FROM pay_attempts WHERE created_at < NOW() - INTERVAL 1 DAY");
     }
-    try:
-        r = requests.post(
-            API_URL, json=payload, timeout=TIMEOUT_SECONDS,
-            headers={"Accept": "application/json",
-                     "User-Agent": f"RatTara-License/{APP_VERSION}"},
-        )
-    except requests.exceptions.SSLError:
-        return False, 0, {}, "TLS certificate check failed. Connection is not trusted."
-    except requests.exceptions.Timeout:
-        return False, 0, {}, "The server did not respond in time. Try again later."
-    except requests.exceptions.ConnectionError:
-        return False, 0, {}, "Could not connect. Check your internet connection."
-    except requests.exceptions.RequestException as exc:
-        return False, 0, {}, f"Request error: {type(exc).__name__}"
+}
 
-    try:
-        data = r.json()
-        if not isinstance(data, dict):
-            raise ValueError
-    except ValueError:
-        return False, r.status_code, {}, "The server returned an invalid response."
+function alertOwner(array $secrets, string $text): void
+{
+    error_log('RatTara pay alert: ' . $text);
+    $token = $secrets['telegram_bot_token'] ?? '';
+    $chat  = $secrets['telegram_chat_id'] ?? '';
+    if ($token === '' || $chat === '') { return; }
+    $ch = curl_init("https://api.telegram.org/bot{$token}/sendMessage");
+    curl_setopt_array($ch, [
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => ['chat_id' => $chat, 'text' => "RatTara: " . $text],
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => 5,
+    ]);
+    curl_exec($ch);
+    curl_close($ch);
+}
 
-    signed = verify_signature(data, key, nonce, dev)
-    if data.get("success") is True and not signed:
-        # A "success" that is not properly signed is never trusted.
-        return False, r.status_code, {}, "Reply was not signed by the RatTara server. Rejected."
+/** Signed call to Binance Pay history. Returns list of records or null on failure. */
+function binanceFetch(array $secrets): ?array
+{
+    $nowMs = (int)round(microtime(true) * 1000);
+    $query = http_build_query([
+        'startTimestamp' => $nowMs - BINANCE_LOOKBACK_MS,
+        'endTimestamp'   => $nowMs,
+        'limit'          => 100,
+        'recvWindow'     => 10000,
+        'timestamp'      => $nowMs,
+    ]);
+    $sig = hash_hmac('sha256', $query, $secrets['binance_api_secret']);
+    $ch = curl_init('https://api.binance.com/sapi/v1/pay/transactions?' . $query . '&signature=' . $sig);
+    curl_setopt_array($ch, [
+        CURLOPT_HTTPHEADER => ['X-MBX-APIKEY: ' . $secrets['binance_api_key']],
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => 12,
+        CURLOPT_SSL_VERIFYPEER => true,
+    ]);
+    $body = curl_exec($ch);
+    $http = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
 
-    ok = r.ok and data.get("success") is True and signed
-    return ok, r.status_code, data, None
+    $json = is_string($body) ? json_decode($body, true) : null;
+    if ($http !== 200 || !is_array($json) || ($json['code'] ?? '') !== '000000' || !is_array($json['data'] ?? null)) {
+        error_log('RatTara Binance fetch failed: HTTP ' . $http . ' ' . substr((string)$body, 0, 300));
+        return null;
+    }
+    return $json['data'];
+}
 
+/** Cached wrapper: at most one Binance call per BINANCE_CACHE_SECONDS. */
+function binanceRecords(PDO $pdo, array $secrets): ?array
+{
+    $q = $pdo->query("SELECT payload, (fetched_at > NOW() - INTERVAL " . BINANCE_CACHE_SECONDS . " SECOND) AS fresh
+                      FROM pay_binance_cache WHERE id = 1");
+    $row = $q->fetch();
+    if ($row && (int)$row['fresh'] === 1) {
+        $cached = json_decode($row['payload'], true);
+        if (is_array($cached)) { return $cached; }
+    }
 
-# --------------------------------------------------------------------------
-# Screens
-# --------------------------------------------------------------------------
-def result_screen(ok, status, data, error, title):
-    if error:
-        console.print(Panel(f"[{RED}]{error}[/]", title="[bold]CONNECTION PROBLEM[/]",
-                            border_style=RED, box=box.ROUNDED))
-        return
+    $records = binanceFetch($secrets);
+    if ($records === null) {
+        return null;
+    }
+    $pdo->prepare("INSERT INTO pay_binance_cache (id, fetched_at, payload) VALUES (1, NOW(), ?)
+                   ON DUPLICATE KEY UPDATE fetched_at = NOW(), payload = VALUES(payload)")
+        ->execute([json_encode($records)]);
+    return $records;
+}
 
-    colour = GREEN if ok else RED
-    headline = "✓  LICENSE VALID" if ok else "✕  LICENSE NOT ACCEPTED"
-    message = data.get("message", "No message from server.")
-    console.print(Panel(
-        f"[bold {colour}]{headline}[/]\n[{TEXT}]{message}[/]",
-        title=f"[bold]{title}[/]", border_style=colour, box=box.ROUNDED, padding=(1, 2)))
+// ---------------------------------------------------------------- actions
+try {
 
-    rows = []
-    if data.get("plan"):
-        rows.append(("Plan", str(data["plan"])))
-    if data.get("license_status"):
-        rows.append(("Status", str(data["license_status"]).title()))
-    if data.get("expires_at"):
-        left = days_left(data["expires_at"])
-        suffix = f"  [{MUTED}](~{left} days left)[/]" if left is not None and left >= 0 else ""
-        rows.append(("Expires", f"{data['expires_at']}{suffix}"))
-    if data.get("max_devices") is not None:
-        used = int(data.get("active_devices") or 0)
-        total = int(data["max_devices"])
-        rows.append(("Devices", f"{used}/{total}  {bar(used, total, 12)}"))
-    if data.get("device_status"):
-        rows.append(("Device", str(data["device_status"]).replace("_", " ").title()))
-    rows.append(("HTTP", str(status)))
-    if ok:
-        rows.append(("Signature", f"[{GREEN}]verified[/]"))
+    // ---- plans: list plans + where to pay (no database writes)
+    if ($action === 'plans') {
+        $plans = [];
+        foreach (PLANS as $code => [$label, $days, $price]) {
+            $plans[] = ['code' => $code, 'label' => $label, 'days' => $days, 'price' => $price, 'currency' => CURRENCY];
+        }
+        out(200, [
+            'success' => true,
+            'plans' => $plans,
+            'pay_id' => $secrets['binance_pay_id'] ?? '',
+            'currency' => CURRENCY,
+        ]);
+    }
 
-    console.print(Panel(kv_table(rows, colour), border_style=LINE, box=box.ROUNDED))
+    // ---- order: create (or reuse) a pending order with a unique exact amount
+    if ($action === 'order') {
+        $planCode = is_string($input['plan'] ?? null) ? $input['plan'] : '';
+        if (!isset(PLANS[$planCode])) {
+            fail(400, 'bad_plan', 'Unknown plan.');
+        }
+        [$label, $days, $price] = PLANS[$planCode];
+        $nowMs = (int)round(microtime(true) * 1000);
 
+        [$byIp, $byDev] = attemptsCount($pdo, 'order', $ip, $deviceId, 10);
+        if ($byIp >= 40 || $byDev >= 8) {
+            fail(429, 'throttled', 'Too many requests. Please wait a few minutes.');
+        }
 
-def run_check(key, action, title):
-    with console.status(f"[{VIOLET}]Contacting RatTara server…[/]", spinner="dots"):
-        ok, status, data, error = call_server(key, action)
-    result_screen(ok, status, data, error, title)
-    return ok
+        $pdo->beginTransaction();
 
+        // Expire old pending orders.
+        $pdo->prepare("UPDATE pay_orders SET status = 'expired' WHERE status = 'pending' AND expires_ms < ?")
+            ->execute([$nowMs]);
 
-def get_key_input():
-    console.print(Panel(
-        f"[{TEXT}]Paste the 48-character license key from your administrator.[/]\n"
-        f"[{MUTED}]Sent over HTTPS and checked on the server.[/]",
-        title="[bold]ACTIVATE[/]", border_style=VIOLET, box=box.ROUNDED))
-    key = Prompt.ask(f"[{AMBER}]License key[/]").strip().upper()
-    if len(key) != 48 or any(c not in "0123456789ABCDEF" for c in key):
-        console.print(f"[{RED}]That doesn't look like a valid key (48 characters, 0-9 and A-F).[/]")
-        return None
-    return key
+        // Reuse this device's live order for the same plan.
+        $q = $pdo->prepare("SELECT order_ref, amount, expires_ms FROM pay_orders
+                            WHERE device_id = ? AND plan_code = ? AND status = 'pending' AND expires_ms >= ?
+                            ORDER BY id DESC LIMIT 1 FOR UPDATE");
+        $q->execute([$deviceId, $planCode, $nowMs]);
+        $order = $q->fetch();
 
+        if (!$order) {
+            addAttempt($pdo, 'order', $ip, $deviceId);
 
-def screen_activate():
-    header("Activate license")
-    key = get_key_input()
-    if key:
-        console.print()
-        if run_check(key, "activate", "ACTIVATION"):
-            remember_key(key)
-            console.print(f"[{MUTED}]License saved on this device.[/]")
-    wait()
+            // Pick an amount nobody else is currently waiting on: price + 0.0001..0.0099
+            $amount = null;
+            for ($i = 0; $i < 40; $i++) {
+                $candidate = number_format((float)$price + random_int(1, 99) / 10000, 4, '.', '');
+                $q = $pdo->prepare("SELECT COUNT(*) FROM pay_orders WHERE status = 'pending' AND amount = ?");
+                $q->execute([$candidate]);
+                if ((int)$q->fetchColumn() === 0) { $amount = $candidate; break; }
+            }
+            if ($amount === null) {
+                $pdo->rollBack();
+                fail(503, 'busy', 'Server is busy. Please try again in a minute.');
+            }
 
+            $ref = strtoupper(bin2hex(random_bytes(10)));
+            $expiresMs = $nowMs + ORDER_LIFETIME_SECONDS * 1000;
+            $pdo->prepare("INSERT INTO pay_orders (order_ref, device_id, plan_code, days, amount, status, created_ms, expires_ms)
+                           VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)")
+                ->execute([$ref, $deviceId, $planCode, $days, $amount, $nowMs, $expiresMs]);
+            $order = ['order_ref' => $ref, 'amount' => $amount, 'expires_ms' => $expiresMs];
+        }
+        $pdo->commit();
 
-def screen_validate():
-    header("Check license")
-    key = saved_key()
-    if not key:
-        console.print(f"[{AMBER}]No saved license yet. Use option 1 to activate first.[/]")
-        wait()
-        return
-    console.print(f"[{MUTED}]License:[/] [{TEXT}]{mask(key)}[/]\n")
-    run_check(key, "validate", "LICENSE CHECK")
-    wait()
+        out(200, [
+            'success' => true,
+            'order_ref' => $order['order_ref'],
+            'amount' => number_format((float)$order['amount'], 4, '.', ''),
+            'currency' => CURRENCY,
+            'plan' => $label,
+            'pay_id' => $secrets['binance_pay_id'] ?? '',
+            'expires_in' => max(0, (int)(($order['expires_ms'] - $nowMs) / 1000)),
+        ]);
+    }
 
+    // ---- claim: customer sends the Binance transaction ID
+    if ($action === 'claim') {
+        $ref = is_string($input['order_ref'] ?? null) ? strtoupper(trim($input['order_ref'])) : '';
+        $txn = is_string($input['txn_id'] ?? null) ? trim($input['txn_id']) : '';
+        if (!preg_match('/^[A-F0-9]{20}$/', $ref)) {
+            fail(400, 'bad_order', 'Invalid order.');
+        }
+        if (!preg_match('/^[A-Za-z0-9]{6,64}$/', $txn)) {
+            fail(400, 'bad_txn', 'Transaction ID looks wrong. Copy it again from Binance.');
+        }
 
-def screen_device():
-    header("Device information")
-    key = saved_key()
-    rows = [
-        ("Device ID", device_id()),
-        ("Device name", platform.node() or "Unknown"),
-        ("Platform", platform_name()),
-        ("Python", platform.python_version()),
-        ("Client", f"v{APP_VERSION}"),
-        ("License", mask(key) if key else f"[{MUTED}]not activated[/]"),
-    ]
-    console.print(Panel(kv_table(rows, VIOLET), border_style=LINE, box=box.ROUNDED))
-    wait()
+        [$byIp, $byDev] = attemptsCount($pdo, 'claim_fail', $ip, $deviceId, 10);
+        if ($byIp >= 60 || $byDev >= 8) {
+            fail(429, 'throttled', 'Too many wrong attempts. Please wait 10 minutes.');
+        }
 
+        $nowMs = (int)round(microtime(true) * 1000);
 
-def screen_server():
-    header("Server connection")
-    rows = [("Endpoint", API_URL), ("Protocol", "HTTPS"),
-            ("Timeout", f"{TIMEOUT_SECONDS}s"), ("TLS verify", f"[{GREEN}]enabled[/]")]
-    console.print(Panel(kv_table(rows, VIOLET), border_style=LINE, box=box.ROUNDED))
+        $q = $pdo->prepare("SELECT * FROM pay_orders WHERE order_ref = ? AND device_id = ? LIMIT 1");
+        $q->execute([$ref, $deviceId]);
+        $order = $q->fetch();
+        if (!$order) {
+            addAttempt($pdo, 'claim_fail', $ip, $deviceId);
+            fail(404, 'no_order', 'Order not found. Start the purchase again.');
+        }
+        if ($order['status'] === 'paid') {
+            fail(409, 'already_paid', 'This order is already paid.');
+        }
+        if ($order['status'] !== 'pending' || (int)$order['expires_ms'] < $nowMs) {
+            fail(410, 'expired', 'This order expired. Start the purchase again.');
+        }
 
-    with console.status(f"[{VIOLET}]Testing connection…[/]", spinner="dots"):
-        start = time.time()
-        try:
-            # An empty POST is rejected by the API (400/415) — which proves it is reachable.
-            r = requests.post(API_URL, json={}, timeout=TIMEOUT_SECONDS)
-            ms = int((time.time() - start) * 1000)
-            msg = f"[{GREEN}]● Server reachable[/]  [{MUTED}]{ms} ms  (HTTP {r.status_code})[/]"
-        except requests.exceptions.RequestException as exc:
-            msg = f"[{RED}]● Not reachable[/]  [{MUTED}]{type(exc).__name__}[/]"
-    console.print(msg)
-    wait()
+        // Transaction ID already used?
+        $q = $pdo->prepare("SELECT 1 FROM payments WHERE transaction_id = ? LIMIT 1");
+        $q->execute([$txn]);
+        if ($q->fetchColumn()) {
+            addAttempt($pdo, 'claim_fail', $ip, $deviceId);
+            fail(409, 'txn_used', 'This transaction ID was already used.');
+        }
 
+        $records = binanceRecords($pdo, $secrets);
+        if ($records === null) {
+            fail(503, 'binance_down', 'Could not reach the payment checker. Try again in a minute.');
+        }
 
-def screen_forget():
-    header("Remove saved license")
-    if not saved_key():
-        console.print(f"[{MUTED}]Nothing saved on this device.[/]")
-    elif Prompt.ask(f"[{AMBER}]Remove the saved license from this device?[/]",
-                    choices=["y", "n"], default="n") == "y":
-        forget_key()
-        console.print(f"[{GREEN}]Saved license removed.[/]")
-    wait()
+        $found = null;
+        foreach ($records as $r) {
+            if (is_array($r) && (string)($r['transactionId'] ?? '') === $txn) { $found = $r; break; }
+        }
+        if ($found === null) {
+            // Not a "wrong guess" penalty: payments can take a moment to show up.
+            fail(404, 'not_found', 'Payment not found yet. Wait a minute and try again.');
+        }
 
+        $paid     = (float)($found['amount'] ?? 0);
+        $currency = strtoupper((string)($found['currency'] ?? ''));
+        $type     = strtoupper((string)($found['orderType'] ?? ''));
+        $timeMs   = (int)($found['transactionTime'] ?? 0);
+        $expected = (float)$order['amount'];
 
-def menu():
-    key = saved_key()
-    state = (f"[{GREEN}]● License saved[/]  [{MUTED}]{mask(key)}[/]" if key
-             else f"[{AMBER}]● Not activated[/]")
-    table = Table(box=None, show_header=False, expand=True, padding=(0, 1))
-    table.add_column(style=f"bold {VIOLET}", width=4, justify="center")
-    table.add_column(style=TEXT)
-    table.add_row("1", "Activate license")
-    table.add_row("2", "Check license status")
-    table.add_row("3", "Device information")
-    table.add_row("4", "Server connection")
-    table.add_row("5", "Remove saved license")
-    table.add_row("0", "Exit")
-    console.print(Panel(Group(Text.from_markup(state), Text(""), table),
-                        title=f"[bold {VIOLET_SOFT}]MENU[/]",
-                        border_style=LINE, box=box.ROUNDED))
-    return Prompt.ask(f"[bold {VIOLET}]RatTara ›[/]",
-                      choices=["1", "2", "3", "4", "5", "0"], show_choices=False)
+        if ($paid <= 0 || !in_array($type, ALLOWED_ORDER_TYPES, true) || $currency !== CURRENCY) {
+            addAttempt($pdo, 'claim_fail', $ip, $deviceId);
+            fail(422, 'wrong_type', 'That transaction is not a ' . CURRENCY . ' payment to us.');
+        }
+        if ($timeMs < (int)$order['created_ms'] - 30000 || $timeMs > (int)$order['expires_ms'] + 60000) {
+            addAttempt($pdo, 'claim_fail', $ip, $deviceId);
+            fail(422, 'wrong_time', 'That payment was made outside this order time. Start a new purchase.');
+        }
+        if ($paid + 0.00005 < $expected) {
+            addAttempt($pdo, 'claim_fail', $ip, $deviceId);
+            alertOwner($secrets, sprintf('UNDERPAYMENT txn %s: got %.4f, expected %.4f (order %s)', $txn, $paid, $expected, $ref));
+            fail(422, 'underpaid',
+                sprintf('You sent %.4f %s but the price is %.4f. Contact the owner with your transaction ID.', $paid, CURRENCY, $expected));
+        }
 
+        // ---- Payment is good: create customer, license, device, payment in ONE transaction.
+        $pdo->beginTransaction();
 
-def main():
-    while True:
-        header()
-        choice = menu()
-        if choice == "1":
-            screen_activate()
-        elif choice == "2":
-            screen_validate()
-        elif choice == "3":
-            screen_device()
-        elif choice == "4":
-            screen_server()
-        elif choice == "5":
-            screen_forget()
-        else:
-            console.print(f"\n[bold {VIOLET}]Thank you for using RatTara.[/]\n")
-            break
+        $q = $pdo->prepare("SELECT status FROM pay_orders WHERE id = ? FOR UPDATE");
+        $q->execute([$order['id']]);
+        if ($q->fetchColumn() !== 'pending') {
+            $pdo->rollBack();
+            fail(409, 'already_paid', 'This order is already paid.');
+        }
 
+        $licenseKey = strtoupper(bin2hex(random_bytes(24)));   // same format licenses.php makes
+        $keyHash    = hash('sha256', $licenseKey);
+        $days       = (int)$order['days'];
+        $planName   = $days . ' Days';
 
-if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        console.print(f"\n[{AMBER}]Stopped.[/]")
-        sys.exit(0)
+        $pdo->prepare("INSERT INTO customers (name, email, phone) VALUES (?, ?, NULL)")
+            ->execute(['Binance ' . substr($txn, -6), 'binance-' . strtolower(substr($ref, 0, 12)) . '@customers.invalid']);
+        $customerId = (int)$pdo->lastInsertId();
+
+        $pdo->prepare("INSERT INTO licenses (customer_id, license_key_hash, plan_name, status, starts_at, expires_at, max_devices)
+                       VALUES (?, ?, ?, 'active', NOW(), NOW() + INTERVAL ? DAY, 1)")
+            ->execute([$customerId, $keyHash, $planName, $days]);
+        $licenseId = (int)$pdo->lastInsertId();
+
+        try {
+            $pdo->prepare("INSERT INTO payments (customer_id, license_id, amount, currency, payment_method, transaction_id, status, paid_at)
+                           VALUES (?, ?, ?, ?, 'Other', ?, 'completed', NOW())")
+                ->execute([$customerId, $licenseId, $paid, CURRENCY, $txn]);
+        } catch (PDOException $e) {
+            if ($pdo->inTransaction()) { $pdo->rollBack(); }
+            if ((string)$e->getCode() === '23000') {      // UNIQUE hit: someone else used it a moment ago
+                fail(409, 'txn_used', 'This transaction ID was already used.');
+            }
+            throw $e;
+        }
+
+        $pdo->prepare("UPDATE pay_orders SET status = 'paid', txn_id = ?, license_id = ? WHERE id = ?")
+            ->execute([$txn, $licenseId, $order['id']]);
+
+        $pdo->prepare("INSERT INTO audit_logs (admin_id, action, target_type, target_id, details, ip_address)
+                       VALUES (NULL, 'binance_payment', 'license', ?, ?, ?)")
+            ->execute([$licenseId, sprintf('Auto-activated %s for %.4f %s, txn %s', $planName, $paid, CURRENCY, $txn), $ip]);
+
+        $pdo->commit();
+
+        alertOwner($secrets, sprintf('SALE: %s, %.4f %s, txn %s', $planName, $paid, CURRENCY, $txn));
+
+        // The client now saves this key and uses the normal api.php activation.
+        out(200, [
+            'success' => true,
+            'message' => 'Payment confirmed. Subscription activated.',
+            'license_key' => $licenseKey,
+            'plan' => $planName,
+        ]);
+    }
+
+    fail(400, 'bad_action', 'Unknown action.');
+
+} catch (Throwable $e) {
+    if (isset($pdo) && $pdo->inTransaction()) { $pdo->rollBack(); }
+    error_log('RatTara pay.php error: ' . $e->getMessage());
+    fail(500, 'server_error', 'Internal server error.');
+}
