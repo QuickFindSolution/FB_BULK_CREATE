@@ -39,7 +39,8 @@ except ImportError:
 API_URL = "https://rattarasms.com/admin/api.php"
 PAY_URL = "https://rattarasms.com/admin/pay.php"
 APP_VERSION = "1.1.0"
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path.home() / ".rattara"
+BASE_DIR.mkdir(parents=True, exist_ok=True)
 DEVICE_FILE = BASE_DIR / ".rattara_device.json"
 LICENSE_FILE = BASE_DIR / ".rattara_license.json"
 TIMEOUT_SECONDS = 20
