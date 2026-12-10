@@ -46,7 +46,7 @@ LICENSE_FILE = BASE_DIR / ".rattara_license.json"
 TIMEOUT_SECONDS = 20
 
 TOOL_SUBTITLE = "license client"
-INBOX = "@YOUR_USERNAME"          # support contact shown on the payment screen
+INBOX = "@RatTaraXOTP"          # support contact shown on the payment screen
 # Taka prices are only for display; the server decides the real USDT price.
 TAKA_PRICES = {"15D": "450 TAKA", "30D": "750 TAKA"}
 # -------------------------------------------------------------------------
