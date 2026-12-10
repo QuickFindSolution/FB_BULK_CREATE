@@ -593,7 +593,7 @@ CC_INFO = {
     "256": (9, "0"), "27": (9, "0"), "233": (9, "0"), "212": (9, "0"), "213": (9, "0"),
     "216": (8, ""), "90": (10, "0"), "98": (10, "0"), "7": (10, "8"), "380": (9, "0"),
     "48": (9, ""), "49": (10, "0"), "33": (9, "0"), "39": (10, ""), "34": (9, ""),
-    "55": (11, "0"), "52": (10, ""), "54": (10, "0"), "57": (10, "0"),
+    "55": (11, "0"), "52": (10, ""), "54": (10, "0"), "57": (10, "0"),"229": (8, ""),
 }
 CC_NAME = {"880": "Bangladesh", "91": "India", "92": "Pakistan", "94": "Sri Lanka",
            "977": "Nepal", "1": "United States", "44": "United Kingdom", "61": "Australia",
@@ -607,7 +607,8 @@ CC_NAME = {"880": "Bangladesh", "91": "India", "92": "Pakistan", "94": "Sri Lank
            "34": "Spain", "55": "Brazil", "52": "Mexico", "54": "Argentina",
            "57": "Colombia", "86": "China", "81": "Japan", "82": "South Korea",
            "64": "New Zealand", "31": "Netherlands", "32": "Belgium", "41": "Switzerland",
-           "43": "Austria"}
+           "43": "Austria","229": "Benin",
+          }
 
 ERR_WORDS = [("already registered", "USED"), ("already have an account", "USED"),
              ("already been registered", "USED"), ("already taken", "USED"),
@@ -1864,7 +1865,12 @@ COUNTRY = {
     "64": ("New Zealand", ["Liam", "Oliver", "Jack", "Noah", "Charlie", "Lucas", "Mason", "Tane"],
            ["Charlotte", "Isla", "Amelia", "Olivia", "Ruby", "Maia", "Aria", "Sophie"],
            ["Smith", "Wilson", "Brown", "Taylor", "Walker", "King", "Harris", "Thompson"],
-           [("SM-A135F", "13"), ("Pixel 7a", "14")])}
+           [("SM-A135F", "13"), ("Pixel 7a", "14")]),
+    "229": ("Benin", ["Koffi", "Gilles", "Romaric", "Martial", "Serge", "Wilfried", "Rodrigue", "Yannick"],
+            ["Aurelie", "Nadège", "Clarisse", "Sandrine", "Carine", "Estelle", " Mireille", "Solange"],
+            ["Houngbedji", "Ahanhanzo", "Dossou", "Gandonou", "Zinsou", "Ahouansou", "Tossou", "Kpadonou"],
+            [("SM-A047F", "12"), ("Redmi 10A", "11")]),
+}
 
 
 def geo(cc):
